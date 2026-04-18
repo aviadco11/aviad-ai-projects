@@ -1,0 +1,107 @@
+# endpoint : http://localhost:80, http://pmm-server:80
+# Credentials
+# PMM UI: admin / admin
+# PostgreSQL for monitoring: postgresdb / postgresdb123
+# pgadmin connector : http://localhost:5050
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: postgresdb_postgres
+    restart: always
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/init-postgres.sql
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c track_activity_query_size=2048
+      -c logging_collector=on
+      -c log_min_duration_statement=10
+      -c log_line_prefix='%m [%p] %q%u@%d '
+      -c log_statement=none
+    networks:
+      - postgresdb_network
+
+  pmm-server:
+    image: percona/pmm-server:2
+    container_name: postgresdb_pmm_server
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - pmm_data:/srv
+    networks:
+      - postgresdb_network
+
+  pmm-client:
+    image: percona/pmm-client:2
+    container_name: postgresdb_pmm_client
+    depends_on:
+      - pmm-server
+      - postgres
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # 1. Clear old configs to prevent registration conflicts
+        rm -f /usr/local/percona/pmm2/config/pmm-agent.yml
+
+        # 2. Use the exact flag format found in your 'pmm-admin config --help'
+        pmm-admin config --server-insecure-tls --server-url="https://admin:admin@pmm-server:443"
+
+        # 3. Start the agent daemon in the background
+        pmm-agent --config-file=/usr/local/percona/pmm2/config/pmm-agent.yml &
+        
+        # 4. Wait for the agent to initialize before adding the DB
+        echo "Waiting for pmm-agent to start..."
+        until pmm-admin status >/dev/null 2>&1; do
+          sleep 2
+        done
+
+        # 5. Add the PostgreSQL service for monitoring
+        pmm-admin add postgresql \
+          --username=${POSTGRES_USER} \
+          --password=${POSTGRES_PASSWORD} \
+          --host=postgresdb_postgres \
+          --port=5432 \
+          --database=${POSTGRES_DB} \
+          --service-name=postgresdb_postgres \
+          --query-source=pgstatstatements
+        
+        # Keep the container running
+        wait
+    networks:
+      - postgresdb_network
+
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: postgresdb_pgadmin
+    restart: always
+    depends_on:
+      - postgres
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_DEFAULT_EMAIL}
+      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - postgresdb_network
+
+networks:
+  postgresdb_network:
+    name: postgresdb_network  # Fixed name to prevent folder-prefixing
+    driver: bridge
+
+volumes:
+  postgres_data:
+  pmm_data:
+  pgadmin_data:
